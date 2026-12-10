@@ -22,27 +22,109 @@ import { isPlainObject } from './time.util.js';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
+const MAX_CACHE_SIZE = 2000;
+
+interface DeferredRule {
+  promise: Promise<CompiledRuleBody>;
+  resolve: (body: CompiledRuleBody) => void;
+  reject: (err: unknown) => void;
+  settled: boolean;
+}
+
+function deepFreeze<T>(obj: T): T {
+  if (obj !== null && typeof obj === 'object') {
+    Object.freeze(obj);
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        deepFreeze(item);
+      }
+    } else {
+      for (const key of Object.keys(obj)) {
+        deepFreeze((obj as Record<string, unknown>)[key]);
+      }
+    }
+  }
+  return obj;
+}
 
 @Injectable()
 export class RuleCompilerService {
   private readonly logger = new Logger(RuleCompilerService.name);
   private readonly cache = new Map<string, CompiledRuleBody>();
+  private readonly inFlight = new Map<string, Promise<CompiledRuleBody>>();
 
   async compileRuleset(raw: RawRuleset): Promise<CompiledRuleset> {
     const enabledRules = raw.rules.filter((r) => r.enabled);
-    const uncachedMap = new Map<string, { id: string; text: string }>();
-
+    const uniqueByText = new Map<string, string>();
     for (const r of enabledRules) {
-      if (!this.cache.has(r.text) && !uncachedMap.has(r.text)) {
-        uncachedMap.set(r.text, { id: r.id, text: r.text });
+      if (!uniqueByText.has(r.text)) {
+        uniqueByText.set(r.text, r.id);
       }
     }
 
-    if (uncachedMap.size > 0) {
-      const items = Array.from(uncachedMap.values());
-      const compiledByText = await this.compileBatch(items);
-      for (const [text, body] of compiledByText.entries()) {
-        this.cache.set(text, body);
+    const resolvedBodies = new Map<string, CompiledRuleBody>();
+    const awaitPromises = new Map<string, Promise<CompiledRuleBody>>();
+    const toFetch: Array<{ id: string; text: string }> = [];
+
+    let cacheHits = 0;
+    let coalesced = 0;
+
+    for (const [text, id] of uniqueByText.entries()) {
+      const cached = this.getFromCache(text);
+      if (cached !== undefined) {
+        cacheHits += 1;
+        resolvedBodies.set(text, cached);
+        continue;
+      }
+
+      const existingInFlight = this.inFlight.get(text);
+      if (existingInFlight !== undefined) {
+        coalesced += 1;
+        awaitPromises.set(text, existingInFlight);
+        continue;
+      }
+
+      toFetch.push({ id, text });
+    }
+
+    const llmFetched = toFetch.length;
+
+    if (toFetch.length > 0) {
+      const deferreds = new Map<string, DeferredRule>();
+
+      for (const item of toFetch) {
+        let resolveFn!: (body: CompiledRuleBody) => void;
+        let rejectFn!: (err: unknown) => void;
+        const promise = new Promise<CompiledRuleBody>((resolve, reject) => {
+          resolveFn = resolve;
+          rejectFn = reject;
+        });
+        // Prevent unhandled rejection if multiple coalesced promises reject before Promise.all observes all of them
+        promise.catch(() => {});
+
+        const deferred: DeferredRule = {
+          promise,
+          resolve: resolveFn,
+          reject: rejectFn,
+          settled: false,
+        };
+        deferreds.set(item.text, deferred);
+        this.inFlight.set(item.text, promise);
+        awaitPromises.set(item.text, promise);
+      }
+
+      void this.fetchAndSettleBatch(toFetch, deferreds);
+    }
+
+    this.logger.log(
+      `[RuleCompiler] total=${enabledRules.length} cacheHits=${cacheHits} coalesced=${coalesced} llmFetched=${llmFetched}`,
+    );
+
+    if (awaitPromises.size > 0) {
+      const entries = Array.from(awaitPromises.entries());
+      const bodies = await Promise.all(entries.map(([, p]) => p));
+      for (let i = 0; i < entries.length; i++) {
+        resolvedBodies.set(entries[i][0], bodies[i]);
       }
     }
 
@@ -57,17 +139,17 @@ export class RuleCompilerService {
           stop: false,
         };
       }
-      const cached = this.cache.get(r.text);
-      if (!cached) {
+      const body = resolvedBodies.get(r.text);
+      if (!body) {
         throw new NightWatchHttpException(422, 'COMPILATION_FAILED');
       }
       return {
         id: r.id,
         priority: r.priority,
         enabled: true,
-        when: cached.when,
-        then: cached.then,
-        stop: cached.stop,
+        when: body.when,
+        then: body.then,
+        stop: body.stop,
       };
     });
 
@@ -79,6 +161,70 @@ export class RuleCompilerService {
       },
       rules: compiledRules,
     };
+  }
+
+  private getFromCache(text: string): CompiledRuleBody | undefined {
+    const hit = this.cache.get(text);
+    if (hit === undefined) {
+      return undefined;
+    }
+    this.cache.delete(text);
+    this.cache.set(text, hit);
+    return hit;
+  }
+
+  private setInCache(text: string, body: CompiledRuleBody): void {
+    const frozen = deepFreeze(body);
+    if (this.cache.has(text)) {
+      this.cache.delete(text);
+    } else if (this.cache.size >= MAX_CACHE_SIZE) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
+    }
+    this.cache.set(text, frozen);
+  }
+
+  private async fetchAndSettleBatch(
+    toFetch: Array<{ id: string; text: string }>,
+    deferreds: Map<string, DeferredRule>,
+  ): Promise<void> {
+    try {
+      const compiledByText = await this.compileBatch(toFetch);
+      for (const [text, body] of compiledByText.entries()) {
+        this.setInCache(text, body);
+        const frozen = this.cache.get(text) ?? body;
+        const deferred = deferreds.get(text);
+        if (deferred && !deferred.settled) {
+          deferred.settled = true;
+          deferred.resolve(frozen);
+        }
+      }
+      for (const deferred of deferreds.values()) {
+        if (!deferred.settled) {
+          deferred.settled = true;
+          deferred.reject(
+            new NightWatchHttpException(422, 'COMPILATION_FAILED'),
+          );
+        }
+      }
+    } catch (err) {
+      const failure =
+        err instanceof NightWatchHttpException
+          ? err
+          : new NightWatchHttpException(422, 'COMPILATION_FAILED');
+      for (const deferred of deferreds.values()) {
+        if (!deferred.settled) {
+          deferred.settled = true;
+          deferred.reject(failure);
+        }
+      }
+    } finally {
+      for (const item of toFetch) {
+        this.inFlight.delete(item.text);
+      }
+    }
   }
 
   private async compileBatch(
@@ -108,6 +254,30 @@ export class RuleCompilerService {
           : '';
 
       try {
+        if (attempt === 1 && items.length > 6) {
+          const mid = Math.ceil(items.length / 2);
+          const [left, right] = await Promise.all([
+            this.callOpenRouter(
+              apiKey,
+              model,
+              items.slice(0, mid),
+              timeoutMs,
+              retryHint,
+            ),
+            this.callOpenRouter(
+              apiKey,
+              model,
+              items.slice(mid),
+              timeoutMs,
+              retryHint,
+            ),
+          ]);
+          const merged = new Map<string, CompiledRuleBody>(left);
+          for (const [k, v] of right.entries()) {
+            merged.set(k, v);
+          }
+          return merged;
+        }
         const result = await this.callOpenRouter(
           apiKey,
           model,

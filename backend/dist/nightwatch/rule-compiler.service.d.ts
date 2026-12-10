@@ -2,7 +2,11 @@ import { CompiledRuleBody, CompiledRuleset, RawRuleset } from './types.js';
 export declare class RuleCompilerService {
     private readonly logger;
     private readonly cache;
+    private readonly inFlight;
     compileRuleset(raw: RawRuleset): Promise<CompiledRuleset>;
+    private getFromCache;
+    private setInCache;
+    private fetchAndSettleBatch;
     private compileBatch;
     private callOpenRouter;
     private stripMarkdownFences;
