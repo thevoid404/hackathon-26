@@ -8,6 +8,7 @@ export declare class RuleCompilerService {
     private setInCache;
     private fetchAndSettleBatch;
     private compileBatch;
+    private compileChunk;
     private callOpenRouter;
     private stripMarkdownFences;
     validateCompiledRuleBody(obj: unknown): {

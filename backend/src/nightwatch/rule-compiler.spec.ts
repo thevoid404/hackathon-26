@@ -46,7 +46,9 @@ describe('RuleCompilerService — Exact-Text LRU Cache & In-Flight Coalescing', 
       const body = JSON.parse(String(init?.body)) as {
         messages: Array<{ role: string; content: string }>;
       };
-      const userPayload = JSON.parse(body.messages[1].content) as {
+      const userPayload = JSON.parse(
+        body.messages[1].content.split('\n')[0],
+      ) as {
         rules: Array<{ id: string; text: string }>;
       };
 
@@ -120,7 +122,9 @@ describe('RuleCompilerService — Exact-Text LRU Cache & In-Flight Coalescing', 
       const body = JSON.parse(String(init?.body)) as {
         messages: Array<{ role: string; content: string }>;
       };
-      const userPayload = JSON.parse(body.messages[1].content) as {
+      const userPayload = JSON.parse(
+        body.messages[1].content.split('\n')[0],
+      ) as {
         rules: Array<{ id: string; text: string }>;
       };
       return new Response(
@@ -172,7 +176,9 @@ describe('RuleCompilerService — Exact-Text LRU Cache & In-Flight Coalescing', 
       const body = JSON.parse(String(init?.body)) as {
         messages: Array<{ role: string; content: string }>;
       };
-      const userPayload = JSON.parse(body.messages[1].content) as {
+      const userPayload = JSON.parse(
+        body.messages[1].content.split('\n')[0],
+      ) as {
         rules: Array<{ id: string; text: string }>;
       };
       return new Response(
@@ -224,7 +230,9 @@ describe('RuleCompilerService — Exact-Text LRU Cache & In-Flight Coalescing', 
       const body = JSON.parse(String(init?.body)) as {
         messages: Array<{ role: string; content: string }>;
       };
-      const userPayload = JSON.parse(body.messages[1].content) as {
+      const userPayload = JSON.parse(
+        body.messages[1].content.split('\n')[0],
+      ) as {
         rules: Array<{ id: string; text: string }>;
       };
       return new Response(
@@ -254,7 +262,7 @@ describe('RuleCompilerService — Exact-Text LRU Cache & In-Flight Coalescing', 
 
     const compiler = new RuleCompilerService();
 
-    // Populate 2000 distinct cached rules in 20 batches of 100
+    // Populate 2000 distinct cached rules in 20 batches of 100 (17 chunks of <=6 per batch = 340 fetches)
     for (let b = 0; b < 20; b++) {
       const rules = Array.from({ length: 100 }, (_, i) => ({
         id: `R-${b}-${i}`,
@@ -268,30 +276,95 @@ describe('RuleCompilerService — Exact-Text LRU Cache & In-Flight Coalescing', 
         rules,
       });
     }
-    expect(fetchCount).toBe(20);
+    expect(fetchCount).toBe(340);
 
     // Touch Rule text #0 so it becomes hot, making Rule text #1 the LRU entry
     await compiler.compileRuleset(
       makeRuleset('V-HOT', 'R-HOT', 1, 'Rule text #0'),
     );
-    expect(fetchCount).toBe(20);
+    expect(fetchCount).toBe(340);
 
     // Insert Rule text #2000 -> should evict Rule text #1 (NOT Rule text #0)
     await compiler.compileRuleset(
       makeRuleset('V-NEW', 'R-NEW', 1, 'Rule text #2000'),
     );
-    expect(fetchCount).toBe(21);
+    expect(fetchCount).toBe(341);
 
     // Rule text #0 is still a cache hit
     await compiler.compileRuleset(
       makeRuleset('V-HOT-2', 'R-HOT-2', 1, 'Rule text #0'),
     );
-    expect(fetchCount).toBe(21);
+    expect(fetchCount).toBe(341);
 
     // Rule text #1 was evicted, so it triggers a new fetch
     await compiler.compileRuleset(
       makeRuleset('V-EVICTED', 'R-EVICTED', 1, 'Rule text #1'),
     );
-    expect(fetchCount).toBe(22);
+    expect(fetchCount).toBe(342);
+  });
+
+  it('splits large rulesets into parallel chunks of 6 and retries only failed chunks', async () => {
+    let fetchCount = 0;
+    let failedOnce = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      fetchCount += 1;
+      const body = JSON.parse(String(init?.body)) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const userPayload = JSON.parse(
+        body.messages[1].content.split('\n')[0],
+      ) as {
+        rules: Array<{ id: string; text: string }>;
+      };
+
+      // Fail only the single-rule tail chunk on its first attempt
+      if (userPayload.rules.length === 1 && !failedOnce) {
+        failedOnce = true;
+        return new Response('Transient error', { status: 503 });
+      }
+
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  rules: userPayload.rules.map((r) => ({
+                    id: r.id,
+                    when: { fact: 'event.amount', op: 'gte', value: 100 },
+                    then: {
+                      decision: 'HOLD',
+                      reason: 'MULE_ACTIVITY',
+                      freeze: false,
+                    },
+                    stop: false,
+                  })),
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const compiler = new RuleCompilerService();
+    const rules = Array.from({ length: 13 }, (_, i) => ({
+      id: `R-CHUNK-${i}`,
+      priority: i,
+      enabled: true,
+      text: `Chunked rule #${i}`,
+    }));
+
+    const res = await compiler.compileRuleset({
+      version: 'V-CHUNK',
+      default: { decision: 'APPROVE', reason: 'NONE' },
+      rules,
+    });
+
+    // 13 rules -> 3 chunks (6, 6, 1) + 1 retry on ONLY the failed chunk = 4 fetch calls
+    expect(fetchCount).toBe(4);
+    expect(res.rules).toHaveLength(13);
   });
 });

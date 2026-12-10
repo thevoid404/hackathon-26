@@ -23,6 +23,7 @@ import { isPlainObject } from './time.util.js';
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 const MAX_CACHE_SIZE = 2000;
+const CHUNK_SIZE = 6;
 
 interface DeferredRule {
   promise: Promise<CompiledRuleBody>;
@@ -243,53 +244,54 @@ export class RuleCompilerService {
     const fallbackModel =
       process.env.OPENROUTER_FALLBACK_MODEL?.trim() || primaryModel;
 
+    const chunks: Array<Array<{ id: string; text: string }>> = [];
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      chunks.push(items.slice(i, i + CHUNK_SIZE));
+    }
+
+    const chunkMaps = await Promise.all(
+      chunks.map((chunk) =>
+        this.compileChunk(apiKey, primaryModel, fallbackModel, chunk),
+      ),
+    );
+
+    const merged = new Map<string, CompiledRuleBody>();
+    for (const m of chunkMaps) {
+      for (const [text, body] of m.entries()) {
+        merged.set(text, body);
+      }
+    }
+    return merged;
+  }
+
+  private async compileChunk(
+    apiKey: string,
+    primaryModel: string,
+    fallbackModel: string,
+    chunk: Array<{ id: string; text: string }>,
+  ): Promise<Map<string, CompiledRuleBody>> {
     let lastError = '';
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const model = attempt === 0 ? primaryModel : fallbackModel;
-      const timeoutMs = 3500;
+      const timeoutMs = attempt === 0 ? 4000 : 3000;
       const retryHint =
         attempt === 1 && lastError
           ? `\n\nPrevious attempt failed validation: ${lastError}. Fix this and return strict valid JSON.`
           : '';
 
       try {
-        if (attempt === 1 && items.length > 6) {
-          const mid = Math.ceil(items.length / 2);
-          const [left, right] = await Promise.all([
-            this.callOpenRouter(
-              apiKey,
-              model,
-              items.slice(0, mid),
-              timeoutMs,
-              retryHint,
-            ),
-            this.callOpenRouter(
-              apiKey,
-              model,
-              items.slice(mid),
-              timeoutMs,
-              retryHint,
-            ),
-          ]);
-          const merged = new Map<string, CompiledRuleBody>(left);
-          for (const [k, v] of right.entries()) {
-            merged.set(k, v);
-          }
-          return merged;
-        }
-        const result = await this.callOpenRouter(
+        return await this.callOpenRouter(
           apiKey,
           model,
-          items,
+          chunk,
           timeoutMs,
           retryHint,
         );
-        return result;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
         this.logger.warn(
-          `Rule compilation attempt ${attempt + 1} (${model}) failed: ${lastError}`,
+          `Rule chunk compilation attempt ${attempt + 1} (${model}, size=${chunk.length}) failed: ${lastError}`,
         );
       }
     }
@@ -310,6 +312,7 @@ export class RuleCompilerService {
       const body: Record<string, unknown> = {
         model,
         temperature: 0,
+        max_tokens: 4096,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: COMPILER_SYSTEM_PROMPT },
