@@ -3,3 +3,6 @@ node_modules
 .env
 
 /generated/prisma
+backend/Night_Watch_Night_0.json
+backend/Night_Watch_Problem_Statement.pdf
+backend/Night_Watch_Rule_Language.pdf
